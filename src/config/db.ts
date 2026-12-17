@@ -16,4 +16,9 @@ if (!process.env.DATABASE_URL) {
 // Cria a conexão centralizada com PostgreSQL
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  // Limita conexões por instância para evitar esgotar o limite do Neon
+  // quando a Vercel cria várias instâncias serverless. Use a URL pooled do Neon.
+  max: 1,
+  idleTimeoutMillis: 10_000,
+  connectionTimeoutMillis: 10_000,
 });

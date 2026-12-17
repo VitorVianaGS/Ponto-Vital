@@ -11,3 +11,5 @@ dist/
 
 # Arquivos de log
 *.log
+# Vercel
+.vercel

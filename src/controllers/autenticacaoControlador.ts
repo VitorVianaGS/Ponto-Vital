@@ -1,12 +1,49 @@
 
 // Importação das dependências utilizadas pelo controlador.
 import { Request, Response, NextFunction } from 'express';
-import { randomBytes } from 'crypto';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { pool } from '../config/db';
 
-// Armazena temporariamente as sessões dos profissionais autenticados.
-// Cada sessão possui o ID do profissional e seu prazo de expiração.
-const sessoes = new Map<string, { id: number; exp: number }>();
+// Em produção, as sessões são assinadas criptograficamente.
+// Assim, a autenticação não depende da memória de uma instância da Vercel.
+const segredoSessao = process.env.SESSION_SECRET || (
+    process.env.NODE_ENV === 'production'
+        ? ''
+        : 'chave-local-apenas-para-desenvolvimento'
+);
+
+if (!segredoSessao) {
+    throw new Error('SESSION_SECRET precisa ser configurada na Vercel.');
+}
+
+function assinarSessao(id: number, exp: number): string {
+    const payload = Buffer.from(JSON.stringify({ id, exp })).toString('base64url');
+    const assinatura = createHmac('sha256', segredoSessao).update(payload).digest('base64url');
+    return `${payload}.${assinatura}`;
+}
+
+function validarSessao(valor: string): { id: number; exp: number } | null {
+    const partes = valor.split('.');
+    if (partes.length !== 2) return null;
+
+    const [payload, assinatura] = partes;
+    const esperada = createHmac('sha256', segredoSessao).update(payload).digest();
+    let recebida: Buffer;
+    try {
+        recebida = Buffer.from(assinatura, 'base64url');
+    } catch {
+        return null;
+    }
+    if (recebida.length !== esperada.length || !timingSafeEqual(recebida, esperada)) return null;
+
+    try {
+        const dados = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+        if (!Number.isInteger(dados.id) || !Number.isFinite(dados.exp) || dados.exp <= Date.now()) return null;
+        return { id: dados.id, exp: dados.exp };
+    } catch {
+        return null;
+    }
+}
 
 // Controla as tentativas de login por endereço IP,
 // limitando tentativas excessivas de autenticação.
@@ -14,7 +51,7 @@ const tentativas = new Map<string, { n: number; ate: number }>();
 
 // Extrai o token de autenticação armazenado no cookie da requisição.
 function token(req: Request) {
-    return /(?:^|;\s*)pv_sessao=([a-f0-9]{64})(?:;|$)/
+    return /(?:^|;\s*)pv_sessao=([^;]+)/
         .exec(req.headers.cookie ?? '')?.[1] ?? '';
 }
 
@@ -106,22 +143,9 @@ export async function entrar(req: Request, res: Response) {
         // Recupera os dados do profissional autenticado.
         const p = r.rows[0];
 
-        // Remove a sessão anterior associada à requisição.
-        sessoes.delete(token(req));
-
-        // Remove as sessões que já expiraram.
-        for (const [k, v] of sessoes) {
-            if (v.exp <= agora) sessoes.delete(k);
-        }
-
-        // Gera um token aleatório de autenticação.
-        const novo = randomBytes(32).toString('hex');
-
-        // Registra a nova sessão com validade de 8 horas.
-        sessoes.set(novo, {
-            id: p.id,
-            exp: agora + 8 * 3600000
-        });
+        // Cria um token assinado com validade de 8 horas.
+        // A assinatura permite validar a sessão em qualquer instância serverless.
+        const novo = assinarSessao(p.id, agora + 8 * 3600000);
 
         // Envia o token ao navegador por meio de um cookie seguro.
         res.cookie('pv_sessao', novo, {
@@ -153,8 +177,8 @@ export async function exigirSessao(
     next: NextFunction
 ) {
 
-    // Recupera a sessão associada ao token da requisição.
-    const s = sessoes.get(token(req));
+    // Valida a sessão assinada, sem depender da memória da instância.
+    const s = validarSessao(token(req));
 
     // Bloqueia o acesso caso a sessão não exista ou esteja expirada.
     if (!s || s.exp <= Date.now()) {
@@ -204,9 +228,8 @@ export async function exigirSessao(
 // Encerra a sessão do profissional autenticado.
 export function sair(req: Request, res: Response) {
 
-    // Remove o token da lista de sessões ativas.
-    sessoes.delete(token(req));
-
+    // Como a sessão é assinada e sem estado no servidor, o logout invalida
+    // o cookie no navegador. O token antigo expira em até 8 horas.
     // Remove o cookie de autenticação do navegador.
     res.clearCookie('pv_sessao', cookie);
 
